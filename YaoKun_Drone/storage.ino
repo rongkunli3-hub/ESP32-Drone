@@ -116,10 +116,17 @@ void loadTunings() {
   }
 
   // 蜂鸣器设置（注意：这些函数在 hardware.ino 中实现）
-  bool mute = g_prefs.getBool("buz_mute", false);
+  // 2026-12-02：出厂默认静音。使用新键 buz_mute_v3，避免旧固件/旧网页
+  // 保存的 false 覆盖新默认值；从这一版开始网页选择继续持久保存。
+  bool mute = g_prefs.getBool("buz_mute_v3", true);
   setBuzzerMute(mute);
+  uint8_t vol = g_prefs.getUChar("buz_vol", kBuzzerDefaultVolume);
+  setBuzzerVolume(vol);
   uint8_t repeat = g_prefs.getUChar("to_repeat", 3);
   setTakeoffRepeat(repeat);
+
+  // 全部状态灯开关（LED引脚已在setup()前段初始化）
+  setLedsDisabled(g_prefs.getBool("leds_off", false));
 
   g_prefs.end();
 }
@@ -159,8 +166,12 @@ void saveTunings() {
   g_prefs.putUInt("imu_filt", (uint32_t)g_filter_mode);
 
   // 蜂鸣器设置
-  g_prefs.putBool("buz_mute", isBuzzerMuted());
+  g_prefs.putBool("buz_mute_v3", isBuzzerMuted());
+  g_prefs.putUChar("buz_vol", getBuzzerVolume());
   g_prefs.putUChar("to_repeat", getTakeoffRepeat());
+
+  // 状态灯设置
+  g_prefs.putBool("leds_off", areLedsDisabled());
 
   g_prefs.end();
 }

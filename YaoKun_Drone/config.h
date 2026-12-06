@@ -517,6 +517,15 @@ static const uint32_t kLedPwmFreqHz = 1000;
 static const uint8_t kLedPwmResolutionBits = 8;
 static const uint32_t kLedPwmMaxDuty = (1U << kLedPwmResolutionBits) - 1U;  // 255
 
+// 蜂鸣器 PWM 参数：用占空比做音量，通道 6 与电机 0~3、LED 4~5 完全分开。
+// 3V 有源蜂鸣器由 S8050 驱动，20kHz 使 PWM 本身听不见；若个别蜂鸣器
+// 在 20kHz 下音量不线性，可把频率改成 4000 再试。
+static const uint32_t kBuzzerPwmFreqHz = 20000;
+static const uint8_t kBuzzerPwmResolutionBits = 8;
+static const uint32_t kBuzzerPwmMaxDuty = (1U << kBuzzerPwmResolutionBits) - 1U;  // 255
+static const uint8_t kBuzzerPwmChannel = 6;
+static const uint8_t kBuzzerDefaultVolume = 60;  // 0~100，默认 60%
+
 // 以下通道常量保留以兼容旧版 LEDC API（新版 ledcWrite 直接用引脚号，但某些地方仍可能用到）
 static const int kMotor0Ch = 0;
 static const int kMotor1Ch = 1;

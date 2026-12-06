@@ -20,6 +20,7 @@
 #include "drone_led.h"
 #include "drone_buzzer.h"
 #include "drone_pid.h"
+#include "drone_althold.h"
 
 // ============================================================
 // 故障保护相关全局变量定义
@@ -54,6 +55,7 @@ void requestKill(uint8_t reason) {
  */
 void disarmNow(uint8_t reason) {
   g_armed = false;
+  altholdSetEnabled(false);                // 上锁必然退出定高
   g_takeoff_sounded = false;               // 重置起飞音效标志（注意：g_takeoff_sounded 在主文件中，需 extern）
   // 紧急停止时不播放短鸣（已在 controlStep 中播放了 BUZ_KILL）
   if (reason != FS_KILL) {

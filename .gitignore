@@ -19,3 +19,5 @@ sketch.yaml.bak
 Thumbs.db
 Desktop.ini
 *.log
+# 本机WiFi凭据（AP+STA调试模式）
+YaoKun_Drone/wifi_secrets.h

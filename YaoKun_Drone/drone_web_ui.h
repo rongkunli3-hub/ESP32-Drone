@@ -14,6 +14,9 @@
 // 20260611 增加所有“应用”按钮的蜂鸣提示音（Web Audio）
 // 20260612 将“状态消息”移至遥控界面，并优化样式使其更醒目；优化浅色主题下虚拟摇杆中心点的可见性（使用主题变量）
 // 20260612 增强设置页面“actionStatus”短暂消息的样式（更大更醒目）
+// 20261128 增加可选键盘操控（WASD+方向键）及空格紧急停止；默认保留原生双摇杆
+// 20261128 设置页增加全部状态灯关闭/开启按钮，设置保存到飞控NVS
+// 20261202 蜂鸣器默认静音；设置页增加启用开关与音量滑钮，设置保存到飞控NVS
 // 20260617 陆地颜色改为绿色（蓝天绿地），姿态仪表改为传统民航姿态仪(ADI)风格：地平线反向倾斜（左倾→左低右高），
 //          模拟真实飞行员 头部保持水平 的视角，飞机左倾 → 地平线 反向倾斜（左低右高）。
 //          代表：Mission Planner、真机仪表            
@@ -114,6 +117,16 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
       color: #fff;
       border-color: #222;
     }
+
+    #inputModeSelect {
+      font-size: 14px;
+      padding: 5px 8px;
+    }
+
+    #keyboardHelp { display: none; }
+    body[data-input-mode="keyboard"] #keyboardHelp { display: block; }
+    body[data-input-mode="keyboard"] #joystickHelp { display: none; }
+    body[data-input-mode="keyboard"] .joy { opacity: 0.58; }
 
     #controlView,
     #settingsView,
@@ -619,7 +632,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     .theme-item:active { transform: scale(0.96); }
   </style>
 </head>
-<body data-mode="control">
+<body data-mode="control" data-input-mode="native">
   <div id="modeBar" class="card">
     <button id="modeControl" class="modeBtn active">遥控</button>
     <button id="modeSettings" class="modeBtn">设置</button>
@@ -641,9 +654,20 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
 
       <div id="centerCol">
         <div class="card" id="controlCard">
+          <div class="row" style="margin-bottom:6px;">
+            <label for="inputModeSelect"><b>操控方式</b></label>
+            <select id="inputModeSelect">
+              <option value="native">原生双摇杆</option>
+              <option value="keyboard">键盘 WASD + 方向键</option>
+            </select>
+          </div>
           <div class="row">
             <label><input id="armSwitch" type="checkbox"> ARM解锁</label>
             <button id="disarmBtn" class="danger">紧急上锁</button>
+          </div>
+          <div class="row" style="margin-top:6px;">
+            <label><input id="altHoldSwitch" type="checkbox"> 定高(仅计算)</label>
+            <span class="muted" id="altHoldState">-</span>
           </div>
           <div class="row" style="margin-top:6px;">
             <div>Throttle油门: <b id="thv">0.00</b></div>
@@ -655,7 +679,8 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
             <b class="statusLabel">状态消息</b>
             <span id="statusMsg" class="statusMsgContent">-</span>
           </div>
-          <small>左摇杆上下：底部=0，顶部=1（保持）。紧急上锁会立即停止电机</small>
+          <small id="joystickHelp">原生摇杆：左侧油门/偏航，右侧俯仰/横滚；空格键紧急停止；F 键定高</small>
+          <small id="keyboardHelp">W/S：油门增减（松开保持）；A/D：左右偏航；方向键：前后左右移动（松开回中）；空格：紧急停止；F：定高开关。W/S保持油门不等于自动定高。</small>
         </div>
 
         <div class="card" id="telemetryCard">
@@ -665,6 +690,10 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
             <div>指令延迟</div><div id="cmdAge">-</div>
             <div>电机输出</div><div id="mot">-</div>
             <div>电池电压</div><div id="vbatt">-</div>
+            <div>激光测距</div><div id="tof">-</div>
+            <div>离地距离</div><div id="alt">-</div>
+            <div>垂直速度</div><div id="vz">-</div>
+            <div>定高计算</div><div id="ah">-</div>
             <div>故障原因</div><div id="fs">-</div>
           </div>
         </div>
@@ -702,11 +731,27 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
       </div>
 
       <div class="card" id="tuneCard">
+        <!-- 状态灯设置区域 -->
+        <div class="section">
+          <b>灯光设置</b>
+          <div class="row">
+            <button id="ledToggleBtn">关闭全部灯光</button>
+            <span id="ledStateLabel" class="muted">当前：全部开启</span>
+          </div>
+          <small class="muted">关闭红、绿、蓝状态灯及灯光告警；不影响WiFi、传感器、蜂鸣器和故障保护。设置自动保存，下次上电仍生效。</small>
+        </div>
+
         <!-- 蜂鸣器设置区域 -->
         <div class="section">
           <b>蜂鸣器设置</b>
           <div class="row">
-            <label><input type="checkbox" id="buzzerMuteCheckbox"> 全局静音</label>
+            <label><input type="checkbox" id="buzzerEnableCheckbox"> 启用蜂鸣器</label>
+            <span id="buzzerStateLabel" class="muted">当前：静音</span>
+          </div>
+          <div class="row">
+            <span>音量:</span>
+            <input type="range" id="buzzerVolumeSlider" min="0" max="100" step="1" value="60">
+            <span id="buzzerVolumeValue">60%</span>
           </div>
           <div class="row">
             <span>起飞音效重复次数:</span>
@@ -714,7 +759,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
             <span id="takeoffRepeatValue">3</span>
             <button id="applyTakeoffRepeat">应用</button>
           </div>
-          <small class="muted">静音开关将关闭所有蜂鸣器声音。起飞音效重复次数范围1~10，保存后下次起飞生效。</small>
+          <small class="muted">默认静音；勾选“启用蜂鸣器”后才会发声，音量0%等同于静音。拖动音量松手后会短鸣试听（需先启用）。注意：全局静音也会关闭故障/低电压报警声，飞行时请盯住电压显示。起飞音效重复次数1~10，设置自动保存，下次上电仍生效。</small>
         </div>
 
         <!-- IMU 滤波器切换控件 -->
@@ -898,6 +943,10 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
   const cmdAgeLabel = document.getElementById('cmdAge');
   const motLabel = document.getElementById('mot');
   const vbattLabel = document.getElementById('vbatt');
+  const tofLabel = document.getElementById('tof');
+  const altLabel = document.getElementById('alt');
+  const vzLabel = document.getElementById('vz');
+  const ahLabel = document.getElementById('ah');
   const fsLabel = document.getElementById('fs');
 
   const attNums = document.getElementById('attNums');
@@ -918,7 +967,10 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
   const modeTheme = document.getElementById('modeTheme');
 
   const armSwitch = document.getElementById('armSwitch');
+  const altHoldSwitch = document.getElementById('altHoldSwitch');
+  const altHoldStateLabel = document.getElementById('altHoldState');
   const disarmBtn = document.getElementById('disarmBtn');
+  const inputModeSelect = document.getElementById('inputModeSelect');
   const thv = document.getElementById('thv');
 
   const syncBtn = document.getElementById('syncBtn');
@@ -960,8 +1012,15 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
   const motorTest2 = document.getElementById('motorTest2');
   const motorTest3 = document.getElementById('motorTest3');
 
-  // 蜂鸣器相关控件
-  const buzzerMuteCheckbox = document.getElementById('buzzerMuteCheckbox');
+  // 状态灯与蜂鸣器相关控件
+  const ledToggleBtn = document.getElementById('ledToggleBtn');
+  const ledStateLabel = document.getElementById('ledStateLabel');
+  let ledsOff = false;
+  const buzzerEnableCheckbox = document.getElementById('buzzerEnableCheckbox');
+  const buzzerStateLabel = document.getElementById('buzzerStateLabel');
+  const buzzerVolumeSlider = document.getElementById('buzzerVolumeSlider');
+  const buzzerVolumeValue = document.getElementById('buzzerVolumeValue');
+  let buzzerMuted = true;
   const takeoffRepeatSlider = document.getElementById('takeoffRepeatSlider');
   const takeoffRepeatValue = document.getElementById('takeoffRepeatValue');
   const applyTakeoffRepeat = document.getElementById('applyTakeoffRepeat');
@@ -974,12 +1033,18 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
   const themeGrid = document.getElementById('themeGrid');
 
   let ws = null;
+  let wsReconnectTimer = null;
 
   let roll = 0;
   let pitch = 0;
   let yaw = 0;
   let thr = 0;
   let armReq = 0;
+  let inputMode = 'native';
+  let droneArmed = false;
+  let lastKeyboardTickMs = performance.now();
+  const pressedKeys = new Set();
+  const kKeyboardThrottleRate = 0.35; // 每秒变化0.35，W/S松开后保持当前油门。
 
   let lastAtt = { roll: 0, pitch: 0, yaw: 0 };
   let statusTimer = null;
@@ -1057,6 +1122,50 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     if (thv) thv.textContent = thr.toFixed(2);
   }
 
+  function syncControlSticks() {
+    if (leftJoy && leftStick) {
+      setStickNorm(leftJoy, leftStick, -yaw, throttleToNy(thr));
+    }
+    if (rightJoy && rightStick) {
+      setStickNorm(rightJoy, rightStick, roll, pitch);
+    }
+  }
+
+  function clearKeyboardDirections() {
+    pressedKeys.clear();
+    if (inputMode === 'keyboard') {
+      yaw = 0;
+      roll = 0;
+      pitch = 0;
+      syncControlSticks();
+    }
+  }
+
+  function resetControlCommands() {
+    thr = 0;
+    yaw = 0;
+    roll = 0;
+    pitch = 0;
+    pressedKeys.clear();
+    updateThrottleUi();
+    syncControlSticks();
+  }
+
+  function setInputMode(mode) {
+    if (mode !== 'native' && mode !== 'keyboard') return;
+    if (armReq || droneArmed) {
+      if (inputModeSelect) inputModeSelect.value = inputMode;
+      setStatus('请先上锁，再切换操控方式', 2500);
+      return;
+    }
+    inputMode = mode;
+    document.body.dataset.inputMode = mode;
+    if (inputModeSelect) inputModeSelect.value = mode;
+    resetControlCommands();
+    lastKeyboardTickMs = performance.now();
+    setStatus(mode === 'keyboard' ? '键盘控制：WASD+方向键，空格急停' : '原生双摇杆控制', 2000);
+  }
+
   function setMode(mode) {
     document.body.dataset.mode = mode;
     if (modeControl) modeControl.classList.toggle('active', mode === 'control');
@@ -1069,17 +1178,8 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     if (mode === 'settings' || mode === 'motor' || mode === 'theme') {
       armReq = 0;
       if (armSwitch) armSwitch.checked = false;
-      thr = 0;
-      yaw = 0;
-      roll = 0;
-      pitch = 0;
-      updateThrottleUi();
-      if (leftJoy && leftStick) {
-        setStickNorm(leftJoy, leftStick, 0, throttleToNy(thr));
-      }
-      if (rightJoy && rightStick) {
-        setStickNorm(rightJoy, rightStick, 0, 0);
-      }
+    if (altHoldSwitch) altHoldSwitch.checked = false;
+      resetControlCommands();
       requestAnimationFrame(() => {
         drawAttitude(lastAtt.roll, lastAtt.pitch, lastAtt.yaw);
       });
@@ -1214,14 +1314,29 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
   }
 
   function connectWs() {
-    ws = new WebSocket(`ws://${location.host}/ws`);
-    ws.onopen = () => {
+    // 防止重复连接：已有 CONNECTING/OPEN 连接时不再新建。
+    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+    if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+    const socket = new WebSocket(`ws://${location.host}/ws`);
+    ws = socket;
+    socket.onopen = () => {
+      if (ws !== socket) return;
       wsLabel.textContent = '已连接';
-      if (ws && ws.readyState === 1) ws.send('GET');
+      if (socket.readyState === 1) socket.send('GET');
     };
-    ws.onclose = () => { wsLabel.textContent = '已断开'; setTimeout(connectWs, 500); };
-    ws.onerror = () => { wsLabel.textContent = 'ERR错误'; };
-    ws.onmessage = (ev) => {
+    socket.onclose = () => {
+      if (ws !== socket) return;
+      wsLabel.textContent = '已断开';
+      if (!wsReconnectTimer) {
+        wsReconnectTimer = setTimeout(() => { wsReconnectTimer = null; connectWs(); }, 800);
+      }
+    };
+    socket.onerror = () => {
+      if (ws !== socket) return;
+      wsLabel.textContent = 'ERR错误';
+      try { socket.close(); } catch (e) {}
+    };
+    socket.onmessage = (ev) => {
       const s = String(ev.data || '');
       try {
         const obj = JSON.parse(s);
@@ -1233,7 +1348,8 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
           const pitchTxt = Number.isFinite(pitchDeg) ? pitchDeg.toFixed(1) : '-';
           const yawTxt = Number.isFinite(yawDeg) ? yawDeg.toFixed(1) : '-';
 
-          stateLabel.textContent = obj.armed ? '已解锁' : '已上锁';
+          droneArmed = !!obj.armed;
+          stateLabel.textContent = droneArmed ? '已解锁' : '已上锁';
           attLabel.textContent = `${rollTxt}, ${pitchTxt}, ${yawTxt}`;
           if (attNums) attNums.textContent = `R ${rollTxt} P ${pitchTxt} Y ${yawTxt}`;
           if (attRollLabel) attRollLabel.textContent = rollTxt;
@@ -1259,6 +1375,50 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
           } else if (vbattLabel) {
               vbattLabel.style.color = '';
           }
+          if (tofLabel) {
+            if (!obj.tof_p) {
+              tofLabel.textContent = '未安装';
+              tofLabel.style.color = '';
+            } else if (obj.tof_ok) {
+              tofLabel.textContent = `原始 ${obj.tof_mm} / 滤波 ${obj.tof_f} mm`;
+              tofLabel.style.color = '';
+            } else {
+              tofLabel.textContent = `原始 ${obj.tof_mm} mm 无效 (st=${obj.tof_st})`;
+              tofLabel.style.color = 'orange';
+            }
+          }
+          if (altLabel) {
+            if (!obj.alt_ok) {
+              altLabel.textContent = '--';
+              altLabel.style.color = 'orange';
+            } else {
+              altLabel.textContent = `${Number(obj.alt_m).toFixed(2)} m`;
+              altLabel.style.color = '';
+            }
+          }
+          if (vzLabel) {
+            if (!obj.alt_ok) {
+              vzLabel.textContent = '--';
+              vzLabel.style.color = 'orange';
+            } else {
+              const vzv = Number(obj.vz);
+              vzLabel.textContent = `${vzv >= 0 ? '+' : ''}${vzv.toFixed(2)} m/s`;
+              vzLabel.style.color = '';
+            }
+          }
+          if (ahLabel) {
+            const ahStMap = { 0: '关闭', 1: '计算中', 2: '测距失效', 3: '姿态超限', 4: '油门过低' };
+            if (!obj.ah_on) {
+              ahLabel.textContent = ahStMap[obj.ah_st] || '关闭';
+              ahLabel.style.color = '';
+            } else {
+              const c = Number(obj.ah_corr);
+              ahLabel.textContent = `${Number(obj.ah_thr).toFixed(3)} (基准${Number(obj.ah_base).toFixed(3)} ${c >= 0 ? '+' : ''}${c.toFixed(3)})`;
+              ahLabel.style.color = '';
+            }
+            if (altHoldStateLabel) altHoldStateLabel.textContent = obj.ah_on ? '计算中' : (ahStMap[obj.ah_st] || '关闭');
+            if (!obj.ah_on && altHoldSwitch && altHoldSwitch.checked) altHoldSwitch.checked = false;
+          }
           fsLabel.textContent = fsMap[obj.fs] || String(obj.fs);
           if (statusMsg) statusMsg.textContent = obj.msg ? String(obj.msg) : '-';
 
@@ -1270,6 +1430,14 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
           const tag = obj.tag ? String(obj.tag) : '';
           const ok = obj.ok ? true : false;
           const msg = obj.msg ? String(obj.msg) : '';
+          if (op === 'LEDS_OFF' && ok) {
+            ledsOff = String(msg).toUpperCase() === 'OFF';
+            updateLedToggleUi();
+          }          if (op === 'ALTHOLD' && ok) {
+            const isOn = String(msg).toUpperCase() === 'ON';
+            if (altHoldSwitch) altHoldSwitch.checked = isOn;
+            if (altHoldStateLabel) altHoldStateLabel.textContent = isOn ? '计算中' : '关闭';
+          }
           let text = op || 'ACK';
           if (tag) text += ` ${tag}`;
           text += ok ? ' 成功' : ' 失败';
@@ -1296,9 +1464,18 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
             if (torqueMin) torqueMin.value = obj.limits.torque_min;
             if (torqueSlope) torqueSlope.value = obj.limits.torque_slope;
           }
+          if (obj.leds_off !== undefined) {
+            ledsOff = Number(obj.leds_off) === 1;
+            updateLedToggleUi();
+          }
           // 更新蜂鸣器设置
-          if (buzzerMuteCheckbox && obj.buzzer_mute !== undefined) {
-            buzzerMuteCheckbox.checked = obj.buzzer_mute === 1;
+          if (obj.buzzer_mute !== undefined) {
+            buzzerMuted = Number(obj.buzzer_mute) === 1;
+            updateBuzzerUi();
+          }
+          if (buzzerVolumeSlider && buzzerVolumeValue && obj.buzzer_volume !== undefined) {
+            buzzerVolumeSlider.value = obj.buzzer_volume;
+            buzzerVolumeValue.textContent = obj.buzzer_volume + '%';
           }
           if (takeoffRepeatSlider && takeoffRepeatValue && obj.takeoff_repeat !== undefined) {
             takeoffRepeatSlider.value = obj.takeoff_repeat;
@@ -1317,7 +1494,11 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     };
   }
 
-  // 视图切换事件绑定
+  // 视图与输入方式切换事件绑定
+  if (inputModeSelect) inputModeSelect.addEventListener('change', () => {
+    setInputMode(inputModeSelect.value);
+    inputModeSelect.blur();
+  });
   if (modeControl) modeControl.addEventListener('click', () => setMode('control'));
   if (modeSettings) modeSettings.addEventListener('click', () => setMode('settings'));
   if (modeMotor) modeMotor.addEventListener('click', () => setMode('motor'));
@@ -1329,29 +1510,28 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     });
   }
 
-  if (disarmBtn) {
-    disarmBtn.addEventListener('click', () => {
-      armReq = 0;
-      if (armSwitch) armSwitch.checked = false;
-
-      thr = 0;
-      yaw = 0;
-      roll = 0;
-      pitch = 0;
-
-      updateThrottleUi();
-      if (leftJoy && leftStick) {
-        setStickNorm(leftJoy, leftStick, 0, throttleToNy(thr));
-      }
-      if (rightJoy && rightStick) {
-        setStickNorm(rightJoy, rightStick, 0, 0);
-      }
-
-      if (ws && ws.readyState === 1) {
-        ws.send('K');
-      }
+  if (altHoldSwitch) {
+    altHoldSwitch.addEventListener('change', () => {
+      const on = altHoldSwitch.checked ? 1 : 0;
+      sendWs(`ALTHOLD,${on}`, on ? '正在开启定高(仅计算)' : '正在关闭定高');
     });
   }
+  function toggleAltHold() {
+    if (!altHoldSwitch) return;
+    altHoldSwitch.checked = !altHoldSwitch.checked;
+    altHoldSwitch.dispatchEvent(new Event('change'));
+  }
+
+  function emergencyStop() {
+    armReq = 0;
+    droneArmed = false;
+    if (armSwitch) armSwitch.checked = false;
+    if (altHoldSwitch) altHoldSwitch.checked = false;
+    resetControlCommands();
+    if (ws && ws.readyState === 1) ws.send('K');
+  }
+
+  if (disarmBtn) disarmBtn.addEventListener('click', emergencyStop);
 
   function sendWs(text, statusText) {
     if (!ws || ws.readyState !== 1) {
@@ -1530,6 +1710,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     refreshJoysticks.push(refresh);
 
     areaEl.addEventListener('pointerdown', (e) => {
+      if (inputMode !== 'native') { e.preventDefault(); return; }
       activeId = e.pointerId;
       areaEl.setPointerCapture(activeId);
 
@@ -1544,6 +1725,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     });
 
     areaEl.addEventListener('pointermove', (e) => {
+      if (inputMode !== 'native') return;
       if (activeId === null || e.pointerId !== activeId || !origin) return;
       const mr = maxR();
       const nx = clamp((e.clientX - origin.x) / mr, -1, 1);
@@ -1556,6 +1738,7 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
       if (activeId === null || e.pointerId !== activeId) return;
       activeId = null;
       origin = null;
+      if (inputMode !== 'native') return;
 
       const nx = cfg.centerX ? 0 : curNx;
       const ny = cfg.centerY ? 0 : curNy;
@@ -1604,7 +1787,75 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     }
   });
 
+  function isEditableTarget(target) {
+    if (!target) return false;
+    const tag = target.tagName;
+    if (target.isContentEditable || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag !== 'INPUT') return false;
+    const type = String(target.type || 'text').toLowerCase();
+    return type !== 'checkbox' && type !== 'button';
+  }
+
+  const keyboardCodes = new Set([
+    'KeyW', 'KeyA', 'KeyS', 'KeyD',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'
+  ]);
+
+  window.addEventListener('keydown', (e) => {
+    if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+
+    // 空格是两种输入模式共用的紧急停止，但只在遥控页面响应。
+    if (e.code === 'Space' && document.body.dataset.mode === 'control') {
+      e.preventDefault();
+      if (!e.repeat) emergencyStop();
+      return;
+    }
+    // F 键：定高开关（与鼠标点击开关等效，两种输入模式都可用）
+    if (e.code === 'KeyF' && document.body.dataset.mode === 'control') {
+      e.preventDefault();
+      if (!e.repeat) toggleAltHold();
+      return;
+    }
+    if (inputMode !== 'keyboard' || document.body.dataset.mode !== 'control') return;
+    if (!keyboardCodes.has(e.code)) return;
+    e.preventDefault();
+    pressedKeys.add(e.code);
+  });
+
+  window.addEventListener('keyup', (e) => {
+    if (keyboardCodes.has(e.code)) {
+      pressedKeys.delete(e.code);
+      if (inputMode === 'keyboard' && !isEditableTarget(e.target)) e.preventDefault();
+    }
+    if (e.code === 'Space' && document.body.dataset.mode === 'control' && !isEditableTarget(e.target)) {
+      e.preventDefault();
+    }
+  });
+
+  // 切出窗口或隐藏页面时，至少清除所有方向键，避免“卡键”持续倾斜/偏航。
+  window.addEventListener('blur', clearKeyboardDirections);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) clearKeyboardDirections();
+  });
+
   setInterval(() => {
+    const nowMs = performance.now();
+    const keyDt = clamp((nowMs - lastKeyboardTickMs) / 1000, 0, 0.1);
+    lastKeyboardTickMs = nowMs;
+
+    if (inputMode === 'keyboard' && document.body.dataset.mode === 'control') {
+      const throttleDir = (pressedKeys.has('KeyW') ? 1 : 0) - (pressedKeys.has('KeyS') ? 1 : 0);
+      if (throttleDir !== 0) {
+        thr = clamp(thr + throttleDir * kKeyboardThrottleRate * keyDt, 0, 1);
+        updateThrottleUi();
+      }
+      // 与原生摇杆方向一致：A=左偏航，D=右偏航，上箭头=前进，下箭头=后退。
+      yaw = (pressedKeys.has('KeyA') ? 1 : 0) - (pressedKeys.has('KeyD') ? 1 : 0);
+      roll = (pressedKeys.has('ArrowRight') ? 1 : 0) - (pressedKeys.has('ArrowLeft') ? 1 : 0);
+      pitch = (pressedKeys.has('ArrowDown') ? 1 : 0) - (pressedKeys.has('ArrowUp') ? 1 : 0);
+      syncControlSticks();
+    }
+
     if (!ws || ws.readyState !== 1) return;
     ws.send(`C,${thr.toFixed(3)},${roll.toFixed(3)},${pitch.toFixed(3)},${yaw.toFixed(3)},${armReq}`);
   }, 20);
@@ -1615,11 +1866,45 @@ static const char kIndexHtml[] PROGMEM = R"HTML(
     refreshJoysticks.forEach((fn) => fn());
   });
 
-  // 蜂鸣器静音开关（不播放提示音，仅发送命令）
-  if (buzzerMuteCheckbox) {
-    buzzerMuteCheckbox.addEventListener('change', () => {
-      const mute = buzzerMuteCheckbox.checked ? 1 : 0;
-      sendWs(`BUZZER_MUTE,${mute}`, '设置静音');
+  function updateLedToggleUi() {
+    if (ledToggleBtn) ledToggleBtn.textContent = ledsOff ? '开启全部灯光' : '关闭全部灯光';
+    if (ledStateLabel) ledStateLabel.textContent = ledsOff ? '当前：全部关闭' : '当前：全部开启';
+  }
+
+  function updateBuzzerUi() {
+    if (buzzerEnableCheckbox) buzzerEnableCheckbox.checked = !buzzerMuted;
+    if (buzzerStateLabel) buzzerStateLabel.textContent = buzzerMuted ? '当前：静音' : '当前：开启';
+  }
+
+  if (ledToggleBtn) {
+    ledToggleBtn.addEventListener('click', () => {
+      const off = !ledsOff;
+      sendWs(`LEDS_OFF,${off ? 1 : 0}`, off ? '正在关闭全部灯光' : '正在开启全部灯光');
+    });
+  }
+  updateLedToggleUi();
+  updateBuzzerUi();
+
+  // 蜂鸣器总开关（默认静音；勾选=启用）
+  if (buzzerEnableCheckbox) {
+    buzzerEnableCheckbox.addEventListener('change', () => {
+      const enable = buzzerEnableCheckbox.checked;
+      buzzerMuted = !enable;
+      updateBuzzerUi();
+      sendWs(`BUZZER_MUTE,${enable ? 0 : 1}`, enable ? '正在打开蜂鸣器' : '正在关闭蜂鸣器');
+    });
+  }
+
+  // 蜂鸣器音量：拖动时只更新显示，松手才发送并保存，避免频繁写NVS
+  if (buzzerVolumeSlider && buzzerVolumeValue) {
+    buzzerVolumeSlider.addEventListener('input', () => {
+      buzzerVolumeValue.textContent = buzzerVolumeSlider.value + '%';
+    });
+    buzzerVolumeSlider.addEventListener('change', () => {
+      const val = parseInt(buzzerVolumeSlider.value, 10);
+      if (!isNaN(val) && val >= 0 && val <= 100) {
+        sendWs(`BUZZER_VOLUME,${val}`, `蜂鸣器音量设为 ${val}%`);
+      }
     });
   }
 

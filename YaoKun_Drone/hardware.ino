@@ -12,6 +12,7 @@
  */
 
 #include "drone_types.h"
+#include "ledc_compat.h"
 #include "drone_led.h"
 #include "drone_buzzer.h"
 #include "drone_imu.h"
@@ -23,6 +24,17 @@
 
 // LED 全局变量定义
 LedMode g_led_mode = LED_BOOT; // 当前 LED 模式
+volatile bool g_leds_disabled = false; // 默认开启，loadTunings()会恢复NVS设置
+
+void setLedsDisabled(bool disabled) {
+    g_leds_disabled = disabled;
+    // 立即刷新：关闭时全灭，开启时恢复最近一次红绿蓝逻辑状态。
+    ledOutput(g_led_red_level, g_led_green_level, g_led_blue_state);
+}
+
+bool areLedsDisabled() {
+    return g_leds_disabled;
+}
 
 /**
  * @brief LED 硬件初始化
@@ -32,8 +44,8 @@ LedMode g_led_mode = LED_BOOT; // 当前 LED 模式
  *   - 将蓝色 LED 引脚配置为普通 GPIO 输出
  *   - 初始全部熄灭
  * 
- * 注意：后续写入 PWM 时直接使用 ledcWrite(pin, duty) 通过引脚号输出，
- *       ESP32 内部会自动根据引脚找到对应的通道（4 或 5），
+ * 注意：后续写入 PWM 统一走 ledc_compat.h 的兼容层：
+ *       Arduino-ESP32 2.x 使用通道号，3.x 使用引脚号，
  *       从而与电机通道完全分离，避免资源冲突。
  */
 void ledInit() {
@@ -42,13 +54,13 @@ void ledInit() {
     // 只有一颗灯，占用 LEDC 通道 4（通道 5 空着，与电机 0~3 依然不冲突）。
     // 为什么仍用 PWM 而不是 digitalWrite：呼吸灯、亮度语义在单灯上照样有效，
     // 而且 ledUpdate() 里那套亮度计算可以原样复用，不必为单灯另写一套状态机。
-    ledcAttachChannel(kLedSinglePin, kLedPwmFreqHz, kLedPwmResolutionBits, 4);
+    ledcAttachChannelCompat((uint8_t)kLedSinglePin, kLedPwmFreqHz, kLedPwmResolutionBits, kLed1Ch);
 #else
     // ---------- 三灯板型（S3 / mini 系列）----------
     // 红色 LED 绑定到通道 4，绿色 LED 绑定到通道 5
     // 使用 ledcAttachChannel 手动指定通道，确保与电机通道（0~3）不重叠
-    ledcAttachChannel(led1, kLedPwmFreqHz, kLedPwmResolutionBits, 4);
-    ledcAttachChannel(led2, kLedPwmFreqHz, kLedPwmResolutionBits, 5);
+    ledcAttachChannelCompat((uint8_t)led1, kLedPwmFreqHz, kLedPwmResolutionBits, kLed1Ch);
+    ledcAttachChannelCompat((uint8_t)led2, kLedPwmFreqHz, kLedPwmResolutionBits, kLed2Ch);
 
     // 初始化蓝色 LED 为普通 GPIO 输出，初始熄灭（-1 = 无此灯，跳过）
     if (led3 >= 0) {
@@ -136,7 +148,9 @@ BuzzerPattern g_buzzer_pattern = BUZ_SILENT;
 uint32_t g_buzzer_start_ms = 0;
 uint8_t g_buzzer_sub_state = 0;
 uint32_t g_buzzer_until_ms = 0;
-bool g_buzzer_muted = false;
+bool g_buzzer_muted = true;              // 默认全局静音；网页可开启
+uint8_t g_buzzer_volume = kBuzzerDefaultVolume;
+bool g_buzzer_output_on = false;
 uint8_t g_takeoff_repeat = 3;
 
 // 播放一段简单音效（单段固定时长）
@@ -151,7 +165,9 @@ static void buzzerPlaySingle(BuzzerPattern pattern, uint32_t duration_ms) {
 }
 
 void buzzerInit() {
-    pinMode(BUZZER_PIN, OUTPUT);
+    const bool ok = ledcAttachChannelCompat((uint8_t)BUZZER_PIN, kBuzzerPwmFreqHz,
+                                            kBuzzerPwmResolutionBits, kBuzzerPwmChannel);
+    if (!ok) Serial.println("LEDC buzzer init FAILED");
     buzzerSet(false);
 }
 
@@ -320,6 +336,7 @@ void buzzerUpdate() {
 }
 
 void buzzerPlay(BuzzerPattern pattern) {
+    if (g_buzzer_muted) { buzzerStop(); return; }
     if (g_buzzer_pattern != BUZ_SILENT && pattern != BUZ_KILL) {
         buzzerStop();
     }
@@ -384,11 +401,25 @@ void setBuzzerMute(bool mute) {
     g_buzzer_muted = mute;
     if (mute) {
         buzzerStop();
+    } else {
+        // 取消静音时刷新一次占空比；当前没有音效就保持 0。
+        buzzerSet(g_buzzer_output_on);
     }
 }
 
 bool isBuzzerMuted() {
     return g_buzzer_muted;
+}
+
+void setBuzzerVolume(uint8_t percent) {
+    if (percent > 100) percent = 100;
+    g_buzzer_volume = percent;
+    // 如果正在响，立即用新音量刷新；没有响则写 0，不会误触发。
+    buzzerSet(g_buzzer_output_on);
+}
+
+uint8_t getBuzzerVolume() {
+    return g_buzzer_volume;
 }
 
 void setTakeoffRepeat(uint8_t times) {
@@ -427,30 +458,30 @@ bool g_motor_fault = false;
 // ============================================================
 
 bool motorInit() {
-    bool ok0 = ledcAttachChannel(kMotor0Pin, kPwmFreqHz, kPwmResolutionBits, 0);
-    bool ok1 = ledcAttachChannel(kMotor1Pin, kPwmFreqHz, kPwmResolutionBits, 1);
-    bool ok2 = ledcAttachChannel(kMotor2Pin, kPwmFreqHz, kPwmResolutionBits, 2);
-    bool ok3 = ledcAttachChannel(kMotor3Pin, kPwmFreqHz, kPwmResolutionBits, 3);
+    bool ok0 = ledcAttachChannelCompat((uint8_t)kMotor0Pin, kPwmFreqHz, kPwmResolutionBits, 0);
+    bool ok1 = ledcAttachChannelCompat((uint8_t)kMotor1Pin, kPwmFreqHz, kPwmResolutionBits, 1);
+    bool ok2 = ledcAttachChannelCompat((uint8_t)kMotor2Pin, kPwmFreqHz, kPwmResolutionBits, 2);
+    bool ok3 = ledcAttachChannelCompat((uint8_t)kMotor3Pin, kPwmFreqHz, kPwmResolutionBits, 3);
     Serial.printf("LEDC attach: %d %d %d %d\n", ok0, ok1, ok2, ok3);
-    ledcWrite(kMotor0Pin, 0);
-    ledcWrite(kMotor1Pin, 0);
-    ledcWrite(kMotor2Pin, 0);
-    ledcWrite(kMotor3Pin, 0);
+    ledcWriteCompat((uint8_t)kMotor0Pin, 0, 0);
+    ledcWriteCompat((uint8_t)kMotor1Pin, 1, 0);
+    ledcWriteCompat((uint8_t)kMotor2Pin, 2, 0);
+    ledcWriteCompat((uint8_t)kMotor3Pin, 3, 0);
     return ok0 && ok1 && ok2 && ok3;
 }
 
-static void motorWriteNorm(int pin, float u) {
+static void motorWriteNorm(int pin, uint8_t channel, float u) {
     const float uu = clampf(u, 0.0f, 1.0f);
     const uint32_t duty = (uint32_t)lrintf(uu * (float)kPwmMaxDuty);
-    ledcWrite(pin, duty);
+    ledcWriteCompat((uint8_t)pin, channel, duty);
 }
 
 void motorsWriteAll(float m0, float m1, float m2, float m3) {
     g_motor_last[0] = m0; g_motor_last[1] = m1; g_motor_last[2] = m2; g_motor_last[3] = m3;
-    motorWriteNorm(kMotor0Pin, m0);
-    motorWriteNorm(kMotor1Pin, m1);
-    motorWriteNorm(kMotor2Pin, m2);
-    motorWriteNorm(kMotor3Pin, m3);
+    motorWriteNorm(kMotor0Pin, 0, m0);
+    motorWriteNorm(kMotor1Pin, 1, m1);
+    motorWriteNorm(kMotor2Pin, 2, m2);
+    motorWriteNorm(kMotor3Pin, 3, m3);
 }
 
 void stopMotorTest() {
@@ -808,9 +839,12 @@ bool Mpu6050::writeReg(uint8_t reg, uint8_t val) {
 
 bool Mpu6050::readRaw(int16_t *ax, int16_t *ay, int16_t *az,
                       int16_t *gx, int16_t *gy, int16_t *gz) {
+    // 用 STOP 而不是 repeated-start：部分 MPU6050 模块/长排线对
+    // repeated-start 很敏感，会出现 WHO=0x00 或 14 字节读不完整。
     Wire.beginTransmission(kMpuAddr);
     Wire.write(0x3B);
-    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.endTransmission(true) != 0) return false;
+    delayMicroseconds(100);
     const uint8_t n = Wire.requestFrom((int)kMpuAddr, 14, (int)true);
     if (n != 14) return false;
     *ax = (int16_t)((Wire.read() << 8) | Wire.read());
@@ -925,6 +959,8 @@ bool Mpu6500::readRaw(int16_t *ax, int16_t *ay, int16_t *az,
 // ImuDriver 类方法
 bool ImuDriver::begin() {
     Wire.begin(kI2cSda, kI2cScl);
+    // 探测阶段先用 100kHz，排除长线/多模块导致的 400kHz 时序问题。
+    Wire.setClock(100000);
     if (testMpu6050()) {
         type_ = IMU_MPU6050;
         if (!mpu6050_.begin()) return false;
@@ -956,17 +992,23 @@ void ImuDriver::calibrateGyro(uint16_t samples, uint16_t delay_ms) {
 }
 
 bool ImuDriver::testMpu6050() {
-    Wire.beginTransmission(kMpuAddr);
-    Wire.write(0x75);
-    if (Wire.endTransmission(false) != 0) return false;
-    Wire.requestFrom(kMpuAddr, 1);
-    if (Wire.available()) {
-        uint8_t whoami = Wire.read();
-        // 读到指纹就顺手设定轴映射（fromSpi=false：I2C 座上无论报什么都按 6050 系）。
-        // 放这里而不是 begin()：探测成功与否与"指纹是否认识"是两件事，
-        // 即使克隆片报 0x70 这类身份值，也先按总线规则覆盖映射。
-        applyAxisMapByWhoAmI(whoami, false);
-        return (whoami == 0x68 || whoami == 0x69 || whoami == 0x70 || whoami == 0x71 || whoami == 0x73);
+    for (uint8_t attempt = 0; attempt < 3; ++attempt) {
+        Wire.beginTransmission(kMpuAddr);
+        Wire.write(0x75);
+        if (Wire.endTransmission(true) == 0) {
+            delayMicroseconds(100);
+            if (Wire.requestFrom((int)kMpuAddr, 1, (int)true) == 1 && Wire.available()) {
+                uint8_t whoami = Wire.read();
+                // 读到指纹就顺手设定轴映射（fromSpi=false：I2C 座上无论报什么都按 6050 系）。
+                // 放这里而不是 begin()：探测成功与否与"指纹是否认识"是两件事，
+                // 即使克隆片报 0x70 这类身份值，也先按总线规则覆盖映射。
+                applyAxisMapByWhoAmI(whoami, false);
+                if (whoami == 0x68 || whoami == 0x69 || whoami == 0x70 || whoami == 0x71 || whoami == 0x73) {
+                    return true;
+                }
+            }
+        }
+        delay(5);
     }
     return false;
 }

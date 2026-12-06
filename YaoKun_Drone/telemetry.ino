@@ -12,6 +12,9 @@
 #include "drone_types.h"
 #include "config.h"
 #include "drone_imu.h"       // 需要 ImuSample 等定义
+#include "drone_tof.h"       // VL53L1X 只读测距（tofMm / tofValid / tofStatus）
+#include "drone_alt.h"       // 高度估计（altPosM / altVelMps）
+#include "drone_althold.h"   // 定高速度环（只计算）
 #include <ESPAsyncWebServer.h>   // 新增：提供 AsyncWebSocket 完整定义
 
 
@@ -102,15 +105,22 @@ void sendTelemetry(float dt, const RcCommand &rc, uint32_t cmd_age_ms, const Run
   strncpy(msg_buf, g_status_msg, sizeof(msg_buf)-1);
   msg_buf[sizeof(msg_buf)-1] = '\0';
   
-  char buf[480];
+  char buf[780];
   snprintf(buf, sizeof(buf),
     "{\"type\":\"tel\",\"t\":%lu,\"armed\":%d,\"roll\":%.2f,\"pitch\":%.2f,\"yaw\":%.2f,"
     "\"dt_ms\":%.2f,\"loop_hz\":%.1f,\"cmd_age\":%lu,\"m0\":%.3f,\"m1\":%.3f,\"m2\":%.3f,\"m3\":%.3f,"
-    "\"vbatt\":%s,\"fs\":%u,\"cal\":\"%s\",\"msg\":\"%s\"}",
+    "\"vbatt\":%s,\"tof_p\":%d,\"tof_ok\":%d,\"tof_mm\":%u,\"tof_f\":%u,\"tof_st\":%u,\"alt_ok\":%d,\"alt_m\":%.3f,\"vz\":%.3f,\"ah_on\":%d,\"ah_thr\":%.3f,\"ah_corr\":%.3f,\"ah_base\":%.3f,\"ah_st\":%u,"
+    "\"fs\":%u,\"cal\":\"%s\",\"msg\":\"%s\"}",
     (unsigned long)now_ms, g_armed ? 1 : 0, g_roll_deg, g_pitch_deg, g_yaw_deg,
     dt * 1000.0f, loop_hz, (unsigned long)cmd_age_ms,
     g_motor_last[0], g_motor_last[1], g_motor_last[2], g_motor_last[3],
-    vbatt_buf, (unsigned int)g_last_fs, cal, msg_buf);
+    vbatt_buf, (int)(tofPresent() ? 1 : 0), (int)(tofValid() ? 1 : 0),
+    (unsigned int)tofMm(), (unsigned int)tofFilteredMm(), (unsigned int)tofStatus(),
+    (int)(altValid() ? 1 : 0), (double)altPosM(), (double)altVelMps(),
+    (int)(altholdEnabled() ? 1 : 0), (double)altholdThrottle(), (double)altholdCorrection(),
+    (double)altholdBase(),
+    (unsigned int)altholdState(),
+    (unsigned int)g_last_fs, cal, msg_buf);
     
   g_ws.textAll(buf);   // g_ws 需要声明为 extern
 }

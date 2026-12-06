@@ -34,6 +34,16 @@
 #include <Preferences.h>
 #include <WiFi.h>
 #include <Wire.h>
+
+// 可选的本地STA配置：wifi_secrets.h已被.gitignore排除，WiFi密码不进入Git。
+// 没有该文件或SSID为空时，仅启用原有AP热点，不影响原来的使用方式。
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#endif
+#ifndef WIFI_STA_SSID
+#define WIFI_STA_SSID ""
+#define WIFI_STA_PASSWORD ""
+#endif
 #include <math.h>
 #include <string.h>
 
@@ -59,12 +69,16 @@
 #include "drone_buzzer.h"    // 蜂鸣器驱动
 #include "drone_pid.h"       // PID 控制器类
 #include "drone_imu.h"       // IMU 驱动类声明
+#include "drone_tof.h"       // VL53L1X 激光测距（只读）
+#include "drone_alt.h"       // 高度估计（只读，不接油门）
+#include "drone_althold.h"   // 定高速度环（小步1：只计算不输出）
 #include "drone_web_ui.h"    // 静态网页
 
 // ============================================================================
 // RC 遥控指令存储（临界区保护）
 // ============================================================================
 bool g_websocket_connected = false;   // WebSocket 连接标志（控制蓝色LED）
+volatile uint16_t g_ws_client_count = 0;  // 当前 WebSocket 客户端数量
 
 // ============================================================================
 // 全局变量（飞控状态、PID 对象、传感器数据等）
@@ -160,18 +174,86 @@ void setStatusMsgFs(uint8_t reason) {
 // ============================================================================
 // WiFi 与 Web 服务器
 // ============================================================================
+static bool g_sta_was_connected = false;
+static uint32_t g_sta_last_retry_ms = 0;
+
+static bool wifiStaConfigured() {
+  return WIFI_STA_SSID[0] != '\0';
+}
+
+static void wifiStaBegin() {
+  g_sta_last_retry_ms = millis();
+  Serial.print("STA connecting to SSID: "); Serial.println(WIFI_STA_SSID);
+  // 不在setup()中等待连接结果，避免路由器离线时阻塞飞控初始化。
+  if (WIFI_STA_PASSWORD[0] != '\0') WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASSWORD);
+  else WiFi.begin(WIFI_STA_SSID);  // 支持开放网络；是否可用仍取决于2.4GHz和认证方式。
+}
+
 static void wifiStartAp() {
-  WiFi.mode(WIFI_AP);
+  // AP+STA：家里/热点调试走STA，原YaoKun_Drone热点始终作为备用入口。
+  WiFi.persistent(false);          // 不把每次运行时连接状态写入Flash。
+  // 没有配置STA时只用AP，避免AP_STA模式下无意义的射频切换。
+  if (wifiStaConfigured()) WiFi.mode(WIFI_AP_STA);
+  else WiFi.mode(WIFI_AP);
+  WiFi.setSleep(false);            // 降低遥控链路的省电延迟。
+  WiFi.setHostname("YaoKun-Drone");
   WiFi.softAP(kApSsid, kApPass);
   delay(100);
   Serial.print("AP IP: "); Serial.println(WiFi.softAPIP());
+  Serial.printf("AP channel: %u\n", (unsigned)WiFi.channel());
+
+  if (wifiStaConfigured()) {
+    WiFi.setAutoReconnect(true);
+    wifiStaBegin();
+  } else {
+    Serial.println("STA disabled: set WIFI_STA_SSID in wifi_secrets.h to enable");
+  }
+}
+
+static void wifiStaUpdate() {
+  if (!wifiStaConfigured()) return;
+  const uint32_t now_ms = millis();
+  static uint32_t last_poll_ms = 0;
+  if (now_ms - last_poll_ms < 500) return;
+  last_poll_ms = now_ms;
+
+  const bool connected = (WiFi.status() == WL_CONNECTED);
+  if (connected && !g_sta_was_connected) {
+    Serial.print("STA connected. IP: "); Serial.println(WiFi.localIP());
+    Serial.printf("AP channel now: %u\n", (unsigned)WiFi.channel());
+    Serial.print("Ready. Open http://"); Serial.print(WiFi.localIP()); Serial.println('/');
+  } else if (!connected && g_sta_was_connected) {
+    Serial.println("STA disconnected; AP remains available at 192.168.4.1");
+  }
+  g_sta_was_connected = connected;
+
+  // 自动重连之外再做低频兜底；断线时不阻塞loop()，也不影响AP。
+  if (!connected && now_ms - g_sta_last_retry_ms >= 30000) {
+    // 重试会触发一次射频扫描，AP 客户端可能瞬间抖动；30秒足够慢，
+    // 也能避免热点不在线时每15秒干扰一次AP。
+    Serial.printf("STA retry... status=%d\n", (int)WiFi.status());
+    WiFi.disconnect(false, false);
+    wifiStaBegin();
+  }
 }
 
 static void webServerStart() {
   g_ws.onEvent(onWsEvent);
   g_server.addHandler(&g_ws);
   g_server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send_P(200, "text/html", kIndexHtml);
+    // 禁止浏览器缓存旧网页：固件更新后必须能立刻看到新的设置项。
+    AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", kIndexHtml);
+    response->addHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    response->addHeader("Pragma", "no-cache");
+    response->addHeader("Expires", "0");
+    request->send(response);
+  });
+  g_server.on("/version", HTTP_GET, [](AsyncWebServerRequest *request) {
+    // 用于确认设备上跑的是不是包含“蜂鸣器音量 + VL53L1X 测距”的新固件。
+    AsyncWebServerResponse *response = request->beginResponse(
+        200, "text/plain", "YaoKun_Drone althold-active 2026-12-06");
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
   });
   g_server.on("/health", HTTP_GET, [](AsyncWebServerRequest *request) {
     request->send(200, "text/plain", "OK");
@@ -447,13 +529,19 @@ static void controlStep(float dt) {
   g_led_mode = LED_ARMED;
 
   // 油门极低时强制停转
-  const float throttle = clampf(rc.throttle, 0.0f, 1.0f);
-  if (throttle <= kArmThrottleMax) {
+  const float throttle_manual = clampf(rc.throttle, 0.0f, 1.0f);
+  if (throttle_manual <= kArmThrottleMax) {
+    altholdSetEnabled(false);          // 油门归零 = 自动退出定高
+    altholdUpdate(throttle_manual, dt);
     motorsWriteAll(0.0f, 0.0f, 0.0f, 0.0f);
     resetAllPid();
     sendTelemetry(dt, rc, cmd_age_ms, cfg);
     return;
   }
+
+  // 定高速度环：小步1 只计算不接管，altholdApplyThrottle() 原样返回手动油门
+  altholdUpdate(throttle_manual, dt);
+  const float throttle = altholdApplyThrottle(throttle_manual);
 
   // 起飞音效触发（首次推油门）
   if (!g_takeoff_sounded && throttle > kArmThrottleMax) {
@@ -561,8 +649,11 @@ void setup() {
   g_led_mode = LED_BOOT;
   ledInit();
 
-  // 蜂鸣器初始化并播放上电提示音
+  // 蜂鸣器初始化。先恢复NVS里的静音/音量设置，再决定是否播放上电提示音。
   buzzerInit();
+  loadTunings();
+  Serial.printf("Buzzer cfg: mute=%d volume=%u\n", (int)isBuzzerMuted(), (unsigned)getBuzzerVolume());
+  Serial.println("Buzzer UI: 2026-12-02 volume-control");
   buzzerPlay(BUZ_POWER_ON);
 
   // 电机初始化（硬件层）
@@ -576,8 +667,18 @@ void setup() {
     setStatusMsg("FAILSAFE: MOTOR_FAIL (LEDC init)");
   }
 
-  // IMU 自动检测与初始化
-  if (!g_imu.begin()) {
+  // IMU 自动检测与初始化。上电后给模块一点稳定时间，并允许两次重试，
+  // 避免个别模块/长排线在第一次探测时返回 WHO=0x00。
+  delay(200);
+  bool imu_ok = false;
+  for (uint8_t attempt = 0; attempt < 3 && !imu_ok; ++attempt) {
+    imu_ok = g_imu.begin();
+    if (!imu_ok) {
+      Serial.printf("IMU init retry %u/3\n", (unsigned)(attempt + 1));
+      delay(250);
+    }
+  }
+  if (!imu_ok) {
     Serial.println("IMU init FAILED (no sensor detected)");
     while (true) delay(1000);
   }
@@ -585,14 +686,19 @@ void setup() {
   g_imu.calibrateGyro(500, 2);
   Serial.println("Gyro calibration done");
 
+  // VL53L1X 激光测距：只读采集，失败不影响起飞（可选外设）
+  tofBegin();
+  altBegin();
+  altholdBegin();
+
+
   // 姿态滤波器初始化
   g_ahrs_madgwick.begin(kMadgwickBeta);
   g_ahrs_mahony.begin(kMahonyKp, kMahonyKi);
   g_ahrs_mahony.setIntegralLimitRads(kMahonyIntegralLimitRads);
   g_ahrs_mahony.setSpinRateLimitDps(kMahonySpinLimitDps);
 
-  // 加载并应用 PID 参数
-  loadTunings();
+  // 应用已加载的 PID 参数（loadTunings() 已在蜂鸣器初始化后提前调用）
   applyTunings(g_tunings);
   resetAllPid();
 
@@ -607,14 +713,14 @@ void setup() {
   // 初始状态为上锁（无故障）
   disarmNow(FS_NONE);
 
-  // 启动 WiFi 热点和 Web 服务器
+  // 启动AP+STA双模式WiFi和Web服务器；STA连接结果由wifiStaUpdate()异步报告。
   wifiStartAp();
   webServerStart();
 
   // 系统就绪提示音
   buzzerPlay(BUZ_READY);
   g_led_mode = LED_DISARMED;
-  Serial.println("Ready. Open http://192.168.4.1/");
+  Serial.println("Ready. AP backup: http://192.168.4.1/");
 }
 
 void loop() {
@@ -625,6 +731,27 @@ void loop() {
 
   // 更新蜂鸣器状态机
   buzzerUpdate();
+
+  // VL53L1X 测距（非阻塞，内部 100Hz 轮询上限；未安装时立即返回）
+  tofUpdate();
+  altUpdate();
+
+  // 非阻塞维护STA连接并报告局域网IP；不触碰RC和电机状态。
+  wifiStaUpdate();
+
+  // WebSocket 维护：清理已断开的客户端，并定期 ping 保活。
+  // 不做这两步时，异常断线的客户端可能占着连接名额，表现为“时连时断”。
+  static uint32_t last_ws_maint_ms = 0;
+  static uint32_t last_ws_ping_ms = 0;
+  const uint32_t ws_now_ms = millis();
+  if (ws_now_ms - last_ws_maint_ms >= 1000) {
+    last_ws_maint_ms = ws_now_ms;
+    g_ws.cleanupClients();
+  }
+  if (g_websocket_connected && (ws_now_ms - last_ws_ping_ms >= 5000)) {
+    last_ws_ping_ms = ws_now_ms;
+    g_ws.pingAll();
+  }
 
   const uint32_t now_us = micros();
   if (last_us == 0) { last_us = now_us; next_us = now_us + kLoopPeriodUs; return; }

@@ -13,6 +13,7 @@
 #include "drone_types.h"
 #include "config.h"
 #include <ESPAsyncWebServer.h>
+#include "drone_althold.h"
 
 // ============================================================================
 // 遥控指令存储（临界区保护）
@@ -57,6 +58,7 @@ void setRcCommand(float throttle, float roll, float pitch, float yaw, bool arm_r
 // 外部变量声明（定义在其他模块）
 extern AsyncWebSocket g_ws;
 extern bool g_websocket_connected;
+extern volatile uint16_t g_ws_client_count;
 extern bool g_armed;
 extern bool g_motor_fault;
 extern volatile bool g_tunings_dirty;
@@ -71,10 +73,12 @@ extern void saveTunings();
 extern void stopMotorTest();
 extern bool startMotorTest(uint8_t index, float throttle, uint32_t duration_ms);
 extern void setBuzzerMute(bool mute);
+extern void setBuzzerVolume(uint8_t percent);
 extern void setTakeoffRepeat(uint8_t times);
 extern void requestCalibration(uint8_t req);
 extern void setStatusMsg(const char* msg);
 extern bool isBuzzerMuted();
+extern uint8_t getBuzzerVolume();
 extern uint8_t getTakeoffRepeat();
 
 /**
@@ -90,7 +94,7 @@ static void sendCfgToClient(AsyncWebSocketClient *client) {
   cfg = g_config;
   imu = g_filter_mode;
   portEXIT_CRITICAL(&g_cfgMux);
-  char buf[520];
+  char buf[560];
   snprintf(buf, sizeof(buf),
     "{\"type\":\"cfg\",\"imu_filter\":%u,\"angle\":{\"kp\":%.6f,\"ki\":%.6f,\"kd\":%.6f},"
     "\"rate\":{\"kp\":%.6f,\"ki\":%.6f,\"kd\":%.6f},"
@@ -98,7 +102,7 @@ static void sendCfgToClient(AsyncWebSocketClient *client) {
     "\"limits\":{\"max_angle\":%.2f,\"max_yaw_rate\":%.2f,\"tilt_disarm\":%.2f,"
     "\"cmd_timeout\":%lu,\"telem_ms\":%lu,"
     "\"torque_min\":%.3f,\"torque_slope\":%.3f},"
-    "\"buzzer_mute\":%d,\"takeoff_repeat\":%d}",
+    "\"buzzer_mute\":%d,\"buzzer_volume\":%u,\"takeoff_repeat\":%d,\"leds_off\":%d}",
     (unsigned int)imu,
     t.angle.kp, t.angle.ki, t.angle.kd,
     t.rate.kp, t.rate.ki, t.rate.kd,
@@ -106,7 +110,8 @@ static void sendCfgToClient(AsyncWebSocketClient *client) {
     cfg.max_angle_deg, cfg.max_yaw_rate_dps, cfg.tilt_disarm_deg,
     (unsigned long)cfg.cmd_timeout_ms, (unsigned long)cfg.telem_period_ms,
     cfg.torque_scale_min, cfg.torque_scale_slope,
-    (int)isBuzzerMuted(), (int)getTakeoffRepeat());
+    (int)isBuzzerMuted(), (unsigned int)getBuzzerVolume(),
+    (int)getTakeoffRepeat(), (int)areLedsDisabled());
   client->text(buf);
 }
 
@@ -232,6 +237,7 @@ static void handleWsText(AsyncWebSocketClient *client, char *msg) {
     if (val_s) {
       bool mute = (atoi(val_s) != 0);
       setBuzzerMute(mute);
+      if (!mute) buzzerPlay(BUZ_SHORT_BEEP);  // 打开时短鸣一声，方便确认音量
       saveTunings();
       sendAck(client, "BUZZER_MUTE", nullptr, true, mute ? "MUTED" : "UNMUTED");
     } else {
@@ -239,6 +245,51 @@ static void handleWsText(AsyncWebSocketClient *client, char *msg) {
     }
     return;
   }
+  // 蜂鸣器音量（0~100）
+  if (strcmp(head, "BUZZER_VOLUME") == 0) {
+    const char *val_s = strtok_r(nullptr, ",", &saveptr);
+    if (val_s) {
+      char *end = nullptr;
+      long vol = strtol(val_s, &end, 10);
+      if (end == val_s || *end != '\0' || vol < 0 || vol > 100) {
+        sendAck(client, "BUZZER_VOLUME", nullptr, false, "RANGE");
+        return;
+      }
+      setBuzzerVolume((uint8_t)vol);
+      if (!isBuzzerMuted()) buzzerPlay(BUZ_SHORT_BEEP);  // 松手后按新音量试听
+      saveTunings();
+      sendAck(client, "BUZZER_VOLUME", nullptr, true, "OK");
+    } else {
+      sendAck(client, "BUZZER_VOLUME", nullptr, false, "BAD");
+    }
+    return;
+  }
+  // 定高开关（小步1：只计算不输出，油门仍走手动）
+  if (strcmp(head, "ALTHOLD") == 0) {
+    const char *val_s = strtok_r(nullptr, ",", &saveptr);
+    if (val_s) {
+      const bool on = (atoi(val_s) != 0);
+      altholdSetEnabled(on);
+      sendAck(client, "ALTHOLD", nullptr, true, on ? "ON" : "OFF");
+    } else {
+      sendAck(client, "ALTHOLD", nullptr, false, "BAD");
+    }
+    return;
+  }
+  // 全部状态灯开关，立即生效并保存到NVS。
+  if (strcmp(head, "LEDS_OFF") == 0) {
+    const char *val_s = strtok_r(nullptr, ",", &saveptr);
+    if (val_s) {
+      const bool off = (atoi(val_s) != 0);
+      setLedsDisabled(off);
+      saveTunings();
+      sendAck(client, "LEDS_OFF", nullptr, true, off ? "OFF" : "ON");
+    } else {
+      sendAck(client, "LEDS_OFF", nullptr, false, "BAD");
+    }
+    return;
+  }
+
   // 设置起飞音效重复次数
   if (strcmp(head, "TAKEOFF_REPEAT") == 0) {
     const char *val_s = strtok_r(nullptr, ",", &saveptr);
@@ -271,13 +322,16 @@ static void handleWsText(AsyncWebSocketClient *client, char *msg) {
 void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
   (void)server; (void)arg;
   if (type == WS_EVT_CONNECT) {
+    g_ws_client_count++;
     g_websocket_connected = true;
     sendCfgToClient(client);
     return;
   }
   if (type == WS_EVT_DISCONNECT) {
-    g_websocket_connected = false;
-    requestKill(FS_WS_DISCONNECT);
+    if (g_ws_client_count > 0) g_ws_client_count--;
+    g_websocket_connected = (g_ws_client_count > 0);
+    // 只有最后一个客户端也断开时才停桨；否则关掉一个网页标签会误杀另一个标签/手机的连接。
+    if (!g_websocket_connected) requestKill(FS_WS_DISCONNECT);
     return;
   }
   if (type != WS_EVT_DATA) return;

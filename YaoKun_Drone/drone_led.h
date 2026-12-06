@@ -13,12 +13,12 @@
  * 注意：蓝色 LED 由主循环中的独立逻辑控制（慢闪/常亮/快闪），不在此模块管理。
  * 
  * 重要设计：红绿 LED 的 PWM 使用固定 LEDC 通道（红色 4，绿色 5），与电机通道（0~3）完全隔离。
- * 写入时直接使用 ledcWrite(pin, duty) 通过引脚号写入，ESP32 会自动映射到对应通道，
+ * 写入时通过 ledc_compat.h 兼容层写入：2.x 用通道号，3.x 用引脚号，
  * 从而避免通道冲突，确保电机和 LED 互不干扰。
  */
 
 #include <Arduino.h>
-#include <esp32-hal-ledc.h>
+#include "ledc_compat.h"
 #include <math.h>
 #include "config.h"           // 获取 led1, led2, led3 引脚及 PWM 常量
 
@@ -40,6 +40,7 @@ enum LedMode : uint8_t {
 // 外部变量声明（定义在 hardware.ino 中）
 // ============================================================
 extern LedMode g_led_mode;       // 当前 LED 模式（由主程序更新）
+extern volatile bool g_leds_disabled; // 全局灯光关闭标志（定义在hardware.ino）
 
 // ============================================================
 // 内部辅助函数（static inline 避免多重定义，且无链接冲突）
@@ -57,20 +58,20 @@ static inline float led_clampf(float v, float vmin, float vmax) {
  * @param pin   GPIO 引脚号（例如 led1, led2, kLedSinglePin）
  * @param level 亮度值，0.0（灭）~ 1.0（最亮）
  *
- * 说明：ESP32 的 ledcWrite 函数支持直接传入引脚号，内部会自动查找该引脚绑定的 LEDC 通道。
+ * 说明：通过 ledc_compat.h 兼容 Arduino-ESP32 2.x（通道号）与 3.x（引脚号）。
  * 由于在 hardware.ino 的 ledInit() 中已经将 led1、led2 分别绑定到通道 4 和 5，
- * 因此这里直接写引脚号是安全的，且不会影响电机（电机使用通道 0~3）。
+ * 因此这里写对应的通道是安全的，且不会影响电机（电机使用通道 0~3）。
  *
  * 🔴 负引脚保护（2026-11-16 加）：config.h 里"不存在的灯"用 -1 表示
  *   （火龙果 2.0 只有一颗灯，led1/led2/led3 全是 -1）。若不判空，
  *   ledcWrite(-1, ...) 会去操作一个不存在的通道号，轻则无效重则越界写寄存器。
  *   所有写灯入口都必须经过这里或 ledOutput()，不允许在别处直接 ledcWrite。
  */
-static inline void ledWriteLevel(int pin, float level) {
+static inline void ledWriteLevel(int pin, uint8_t channel, float level) {
     if (pin < 0) return;    // -1 = 该灯在本板型上不存在
     const float l = led_clampf(level, 0.0f, 1.0f);
     const uint32_t duty = (uint32_t)lrintf(l * (float)kLedPwmMaxDuty);
-    ledcWrite(pin, duty);   // 直接通过引脚号输出 PWM
+    ledcWriteCompat((uint8_t)pin, channel, duty);
 }
 
 // ------------------------------------------------------------
@@ -101,15 +102,18 @@ static bool  g_led_blue_state  = false;  // 最近一次设定的蓝色数字状
  * 调用时机：setLeds() / setBlueLed() / 电压告警覆盖（applyVoltageLed）内部。
  */
 static inline void ledOutput(float red, float green, bool blue) {
+    // 不能在这里直接return：关闭时必须真正把已有的亮灯输出清零。
+    // 影子亮度保持不变，重新开启后可恢复当前状态。
+    if (g_leds_disabled) { red = 0.0f; green = 0.0f; blue = false; }
 #if kLedSingle
     // ---------- 单灯板型：三路合成一颗灯 ----------
     float level = (red > green) ? red : green;
     if (blue && level < 1.0f) level = 1.0f;   // 蓝灯是数字语义，按最亮处理
-    ledWriteLevel(kLedSinglePin, level);
+    ledWriteLevel(kLedSinglePin, kLed1Ch, level);
 #else
     // ---------- 三灯板型（S3 及 mini 系列）：各写各的 ----------
-    ledWriteLevel(led1, red);
-    ledWriteLevel(led2, green);
+    ledWriteLevel(led1, kLed1Ch, red);
+    ledWriteLevel(led2, kLed2Ch, green);
     if (led3 >= 0) digitalWrite(led3, blue ? HIGH : LOW);
 #endif
 }
@@ -159,6 +163,8 @@ void ledInit();
  * 在 loop() 中周期性调用。
  */
 void ledUpdate();
+void setLedsDisabled(bool disabled);
+bool areLedsDisabled();
 
 /* 红、绿、蓝：
 根据代码中的 ledUpdate() 函数和 LedMode 枚举，红绿灯的状态含义如下：

@@ -230,12 +230,16 @@ extern uint8_t g_cal_state;
 // 注意：这些函数实现在 hardware.ino 中，为普通外部函数（无 static）
 void ledInit();
 void ledUpdate();
+void setLedsDisabled(bool disabled);
+bool areLedsDisabled();
 
 void buzzerInit();
 void buzzerUpdate();
 void buzzerPlay(BuzzerPattern pattern);
 void setBuzzerMute(bool mute);
 bool isBuzzerMuted();
+void setBuzzerVolume(uint8_t percent);
+uint8_t getBuzzerVolume();
 void setTakeoffRepeat(uint8_t times);
 uint8_t getTakeoffRepeat();
 void buzzerStopLoop();
