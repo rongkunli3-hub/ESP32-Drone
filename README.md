@@ -1,3 +1,9 @@
+> 📌 **个人课程项目分支**：本仓库在原作基础上增加了 **VL53L1X 激光定高闭环**、
+> 网页遥控增强与若干稳定性修复。
+> 改动清单、文件说明与已知限制见 **[README_改动说明.md](README_改动说明.md)**。
+> 原作：[YaoKunS/ESP32-Drone](https://github.com/YaoKunS/ESP32-Drone)（GPL-3.0）。
+>
+> ⚠️ 本分支的飞行代码只在个人硬件上验证过，**请勿直接用于他人机器**。
 <div align="center">
 
 # ✈️ 耀坤飞控 · YaoKunDrone
